@@ -147,9 +147,10 @@ function autoCheck(plugin: StyleCheckPlugin): Extension {
       constructor(private view: EditorView) {}
       update(u: ViewUpdate) {
         plugin.trackChanges(this.view, u);
-        if (!u.docChanged || !plugin.settings.shouldAutoCheck) return;
-        // Skip text that loads or syncs in. Only the writer's own edits count.
-        if (!u.transactions.some((t) => ["input", "delete", "move", "undo", "redo"].some((e) => t.isUserEvent(e)))) return;
+        if (!u.docChanged) return;
+        // Text that loads or syncs in is not the writer's own edit.
+        if (!u.transactions.some((t) => ["input", "delete", "move", "undo", "redo"].some((e) => t.isUserEvent(e)))) return plugin.textLoaded(this.view);
+        if (!plugin.settings.shouldAutoCheck) return;
         window.clearTimeout(this.timer);
         this.timer = window.setTimeout(() => void plugin.check(this.view, { automatic: true }), 1000);
       }

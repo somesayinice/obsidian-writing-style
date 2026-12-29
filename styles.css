@@ -77,5 +77,7 @@
 
 .sc-package { display: flex; align-items: baseline; justify-content: space-between; gap: var(--size-4-4); }
 .sc-package-name { font-weight: var(--font-semibold); }
-.sc-rules { height: 50vh; overflow-y: auto; }
+.sc-rules { height: 60vh; overflow-y: auto; }
+.sc-rules .setting-item { content-visibility: auto; contain-intrinsic-size: auto 70px; }
+.sc-rules .setting-item-heading { padding-inline: 0; }
 .sc-config { max-height: 55vh; overflow: auto; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--font-ui-smaller); }

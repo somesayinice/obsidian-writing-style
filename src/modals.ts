@@ -257,28 +257,43 @@ export class RulesModal extends Modal {
     );
     search.settingEl.addClass("sc-search");
     const box = contentEl.createDiv({ cls: "sc-rules" });
+    const row = (into: HTMLElement, r: (typeof all)[number]) =>
+      new Setting(into)
+        .setName(r.name)
+        .setDesc(r.message.replace(/%s/g, "…"))
+        .addDropdown((d) =>
+          d
+            .addOptions({ "": r.level ? `As it comes (${r.level})` : "As it comes", off: "Off", ...LEVELS })
+            .setValue(rules[r.name] ?? "")
+            .onChange((v) => {
+              if (v) rules[r.name] = v as Level;
+              else delete rules[r.name];
+              void plugin.settingsChanged();
+            })
+        );
+    let round = 0;
     const list = () => {
+      const mine = ++round;
       box.empty();
+      box.scrollTop = 0;
       const found = all.filter((r) => `${r.name} ${r.message}`.toLowerCase().includes(query));
-      // The changed ones come first when nothing is being searched for.
-      const shown = [...found].sort((a, b) => Number(b.name in rules) - Number(a.name in rules)).slice(0, 60);
-      for (const r of shown) {
-        new Setting(box)
-          .setName(r.name)
-          .setDesc(r.message.replace(/%s/g, "…"))
-          .addDropdown((d) =>
-            d
-              .addOptions({ "": r.level ? `As it comes (${r.level})` : "As it comes", off: "Off", ...LEVELS })
-              .setValue(rules[r.name] ?? "")
-              .onChange((v) => {
-                if (v) rules[r.name] = v as Level;
-                else delete rules[r.name];
-                void plugin.settingsChanged();
-              })
-          );
-      }
-      if (found.length > shown.length) box.createDiv({ cls: "sc-hint", text: `${found.length - shown.length} more. Search to find them.` });
-      if (!found.length) box.createDiv({ cls: "sc-hint", text: all.length ? "No rule matches." : "Turn on a style and check a note once. Its rules then appear here." });
+      if (!found.length) return void box.createDiv({ cls: "sc-hint", text: all.length ? "No rule matches." : "Turn on a style and check a note once. Its rules then appear here." });
+      // The changed ones come first, and then each style with all of its rules.
+      const groups = new Map<string, typeof all>();
+      const put = (name: string, r: (typeof all)[number]) => groups.set(name, [...(groups.get(name) ?? []), r]);
+      for (const r of found) if (r.name in rules) put("Changed by you", r);
+      for (const r of found) if (!(r.name in rules)) put(r.name.split(".")[0], r);
+      const steps = [...groups].flatMap(([name, own]) => [(el: HTMLElement) => void new Setting(el).setName(`${name} (${own.length})`).setHeading(), ...own.map((r) => (el: HTMLElement) => void row(el, r))]);
+      // All of them are listed. A few at a time, so that the window opens at once.
+      const draw = (from: number) => {
+        if (mine !== round || !box.isConnected) return;
+        // Built outside the page, so that it is laid out once and not for each row.
+        const batch = createDiv();
+        for (const step of steps.slice(from, from + 80)) step(batch);
+        box.append(...Array.from(batch.childNodes));
+        if (from + 80 < steps.length) window.setTimeout(() => draw(from + 80));
+      };
+      draw(0);
     };
     list();
   }

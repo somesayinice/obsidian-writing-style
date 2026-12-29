@@ -7,6 +7,7 @@ import type { ValeSeverity } from "./vale.ts";
 
 export interface StyleCheckSettings {
   shouldAutoCheck: boolean;
+  checkOnOpen: boolean;
   minAlertLevel: ValeSeverity;
   sources: Source[];
   /** On or off, for the vocabularies that the writer has switched. */
@@ -25,6 +26,7 @@ export interface StyleCheckSettings {
 
 export const DEFAULT_SETTINGS: StyleCheckSettings = {
   shouldAutoCheck: false,
+  checkOnOpen: false,
   minAlertLevel: "suggestion",
   sources: [
     { id: "write-good", kind: "library", on: true },
@@ -77,8 +79,12 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Check as I write")
-      .setDesc("Checks after each pause of a second. When this is off, use the eye in the status bar.")
+      .setDesc("Checks after each pause of a second.")
       .addToggle((t) => t.setValue(settings.shouldAutoCheck).onChange((v) => this.save({ shouldAutoCheck: v })));
+    new Setting(containerEl)
+      .setName("Check when I open a note")
+      .setDesc("Checks each note as it comes on screen, before you change anything. Reading view cannot show the marks.")
+      .addToggle((t) => t.setValue(settings.checkOnOpen).onChange((v) => this.save({ checkOnOpen: v })));
 
     if (settings.configPath) {
       new Setting(containerEl).setName("Your own Vale config is in use").setDesc("It decides which rules run, and the plugin never changes it. To choose rules here, clear its path under Advanced.");

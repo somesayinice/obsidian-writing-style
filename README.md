@@ -6,7 +6,7 @@ This [Obsidian](https://obsidian.md/) plugin helps you write like a pro by highl
 
 > **Note**
 >
-> **This is a modified version** of [michenriksen/obsidian-writing-style](https://github.com/michenriksen/obsidian-writing-style) 1.0.0-beta, changed on 29 December 2026 for current Obsidian and Vale. See [what changed](#what-changed-in-120). It needs Obsidian 1.8 or later on a computer, because Vale does not run on phones.
+> **This is a modified version** of [michenriksen/obsidian-writing-style](https://github.com/michenriksen/obsidian-writing-style) 1.0.0-beta, changed on 29 December 2026 for current Obsidian and Vale. See [what changed](#what-changed-in-130). It needs Obsidian 1.8 or later on a computer, because Vale does not run on phones.
 
 The plugin uses the open-source [Vale](https://vale.sh) writing style linter to give you suggestions and warnings on much more than just spelling mistakes:
 
@@ -24,7 +24,7 @@ Once installed, the plugin adds an icon in the shape of an eye in the bottom sta
 
 ![Screenshot of the Obsidian Writing Style plugin in the status bar](screenshots/obsidian-writing-style-usage-1.png)
 
-Clicking the icon reveals a menu where it's possible to trigger a writing style check of the current document. It's also possible to toggle automatic checking as you write.
+Click it to check the current note, or to choose when notes are checked by themselves: as you write, when you open them, or both. Checking on opening covers every note on screen, also in splits and after a restart. Notes in background tabs are checked when you go to them.
 
 Click underlined words to see the advice. From there you can apply a fix, ignore that one place, or turn the rule off.
 
@@ -70,6 +70,12 @@ TokenIgnores = (\{[^}]+\})
 4. In Obsidian, open **Settings → Community plugins**, reload the list, and turn on **Writing Style**.
 
 To build from source: `npm install`, `npm test`, `npm run build`.
+
+## What changed in 1.3.0
+
+- “Check when I open a note” is an option of its own.
+- Opening a note from an empty tab, in a split, or by leaving reading view no longer goes unnoticed. Neither does a change that syncs in.
+- “Single rules” lists every rule, grouped by style.
 
 ## What changed in 1.2.0
 

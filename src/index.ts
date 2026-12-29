@@ -19,6 +19,9 @@ interface Run {
 
 /** Above this many characters, checks while typing read only the section. */
 const LONG_NOTE = 60_000;
+/** How often, and how far apart, to look whether a note's text has loaded. */
+const LOAD_TRIES = 25;
+const LOAD_WAIT_MS = 120;
 /** How long to wait before trying a failed download again by itself. */
 const RETRY_MS = 5 * 60_000;
 
@@ -53,14 +56,18 @@ export default class StyleCheckPlugin extends Plugin {
     this.status = this.addStatusBarItem();
     this.status.addClass("mod-clickable", "sc-status");
     this.registerDomEvent(this.status, "click", (e) => this.menu(e));
-    this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.showStatus()));
-    this.registerEvent(
-      this.app.workspace.on("file-open", () => {
-        this.showStatus();
-        const view = this.editor();
-        if (view && this.settings.shouldAutoCheck) void this.check(view, { automatic: true, all: true });
-      })
-    );
+    const { workspace } = this.app;
+    // No single event covers a new tab, a split, a restored window and a switch
+    // from reading to editing. Each of them only asks for a look around.
+    for (const event of ["active-leaf-change", "file-open", "layout-change"] as const) {
+      this.registerEvent(
+        workspace.on(event as "layout-change", () => {
+          this.showStatus();
+          this.lookAround();
+        })
+      );
+    }
+    workspace.onLayoutReady(() => this.lookAround());
     this.showStatus();
 
     // The ids are the original ones, so that existing hotkeys keep working.
@@ -70,6 +77,7 @@ export default class StyleCheckPlugin extends Plugin {
       editorCallback: () => void this.checkActive()
     });
     this.addCommand({ id: "scautocheck-text", name: "Toggle automatic writing style check", callback: () => void this.toggleAuto() });
+    this.addCommand({ id: "scopencheck-text", name: "Toggle checking notes when they open", callback: () => void this.toggleOpen() });
     this.addCommand({ id: "scclear", name: "Clear suggestions", editorCallback: () => this.clear() });
   }
 
@@ -79,6 +87,59 @@ export default class StyleCheckPlugin extends Plugin {
   }
 
   // Checking
+
+  // Notes that open
+
+  /** The note that each editor was last checked for on opening. */
+  private seen = new WeakMap<EditorView, string>();
+
+  /** Checks every note on screen that has not been checked since it opened. */
+  private lookAround = debounce(
+    () => {
+      if (!this.settings.checkOnOpen) return;
+      this.app.workspace.iterateAllLeaves((leaf) => {
+        // Tabs in the background are checked when the writer goes to them.
+        if (leaf.view instanceof MarkdownView && leaf.view.containerEl.isShown()) void this.checkOpened(leaf.view);
+      });
+    },
+    100,
+    true
+  );
+
+  private async checkOpened(view: MarkdownView): Promise<void> {
+    const { file } = view;
+    const cm = editorOf(view);
+    if (!file || !cm || this.seen.get(cm) === file.path) return;
+    this.seen.set(cm, file.path);
+    // Obsidian says that a note is open before its text is in the editor.
+    for (let i = 0; i < LOAD_TRIES; i++) {
+      const text = (await this.app.vault.cachedRead(file)).replace(/\r\n?/g, "\n");
+      if (view.file !== file || editorOf(view) !== cm) return void this.seen.delete(cm);
+      if (cm.state.doc.toString() === text) break;
+      await new Promise((done) => window.setTimeout(done, LOAD_WAIT_MS));
+    }
+    if (view.file === file && editorOf(view) === cm) await this.check(cm, { automatic: true, all: true });
+  }
+
+  /** The text was replaced from outside: another note, or a change that synced in. */
+  textLoaded(view: EditorView): void {
+    if (!this.settings.checkOnOpen) return;
+    this.seen.delete(view);
+    this.lookAround();
+  }
+
+  private async toggleOpen(): Promise<void> {
+    this.settings.checkOnOpen = !this.settings.checkOnOpen;
+    await this.saveSettings();
+    new Notice(this.settings.checkOnOpen ? "Checking notes when you open them." : "Not checking notes when you open them.");
+    this.openSettingChanged();
+  }
+
+  /** Checks what is on screen at once when the option is turned on. */
+  openSettingChanged(): void {
+    this.seen = new WeakMap();
+    this.lookAround();
+  }
 
   /** The editor in front, or null in reading view. */
   private editor(): EditorView | null {
@@ -420,7 +481,7 @@ export default class StyleCheckPlugin extends Plugin {
   }
 
   private menu(e: MouseEvent): void {
-    const auto = this.settings.shouldAutoCheck;
+    const { shouldAutoCheck, checkOnOpen } = this.settings;
     const menu = new Menu();
     const notes = this.editor()?.state.field(aboutNote, false) ?? [];
     for (const a of notes.slice(0, 10)) {
@@ -431,7 +492,8 @@ export default class StyleCheckPlugin extends Plugin {
     }
     menu
       .addItem((i) => i.setTitle("Check this note").setIcon("eye").setSection("do").onClick(() => void this.checkActive()))
-      .addItem((i) => i.setTitle("Check as I write").setIcon("pencil").setSection("do").setChecked(auto).onClick(() => void this.toggleAuto()))
+      .addItem((i) => i.setTitle("Check as I write").setIcon("pencil").setSection("do").setChecked(shouldAutoCheck).onClick(() => void this.toggleAuto()))
+      .addItem((i) => i.setTitle("Check when I open a note").setIcon("file-check").setSection("do").setChecked(checkOnOpen).onClick(() => void this.toggleOpen()))
       .addItem((i) => i.setTitle("Clear suggestions").setIcon("eraser").setSection("do").onClick(() => this.clear()))
       .showAtMouseEvent(e);
   }
@@ -465,6 +527,8 @@ export default class StyleCheckPlugin extends Plugin {
       saved.rules = Object.fromEntries((Array.isArray(saved.ignoreRules) ? saved.ignoreRules : []).map((r) => [String(r), "off"]));
     }
     for (const old of ["saveValeConfig", "glassBg", "baseStyle", "enabledPackages", "ignoreRules"]) delete saved[old];
+    // Up to version 1.2 both were one setting.
+    saved.checkOnOpen ??= saved.shouldAutoCheck ?? false;
     const defaults = structuredClone(DEFAULT_SETTINGS);
     this.settings = { ...defaults, ...saved, skip: { ...defaults.skip, ...saved.skip } };
   }
@@ -484,11 +548,15 @@ export default class StyleCheckPlugin extends Plugin {
 
   private recheck = debounce(
     (quiet: boolean) => {
+      // The other notes on screen are checked with the new settings too.
+      this.seen = new WeakMap();
       const leaf = this.app.workspace.getMostRecentLeaf()?.view;
       const view = leaf instanceof MarkdownView ? editorOf(leaf) : null;
+      if (leaf instanceof MarkdownView && view && leaf.file) this.seen.set(view, leaf.file.path);
+      this.lookAround();
       if (!view) return;
       const checked = (view.state.field(marks, false)?.size ?? 0) > 0;
-      if (checked || this.settings.shouldAutoCheck) void this.check(view, { automatic: true, all: true, quiet });
+      if (checked || this.settings.shouldAutoCheck || this.settings.checkOnOpen) void this.check(view, { automatic: true, all: true, quiet });
     },
     1200,
     true
