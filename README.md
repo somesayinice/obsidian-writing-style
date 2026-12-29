@@ -90,6 +90,7 @@ What is different on a phone or tablet:
 - Your own config file cannot be used, because its path is on a computer. The plugin uses the styles and choices in its settings instead.
 - `Lang`, and sections with conditions such as `[*.md && …]`, are not supported.
 - The first check after a while takes some seconds, because Vale has to start.
+- Vale uses several hundred megabytes of memory while it runs. It is let go after five minutes without a check, but an old phone may not manage.
 
 ### What the plugin gets from the web
 
