@@ -6,7 +6,7 @@ This [Obsidian](https://obsidian.md/) plugin helps you write like a pro by highl
 
 > **Note**
 >
-> **This plugin is in Beta.** This means you should expect bugs and other silliness, but it’s stable enough to be tried out by the adventurous.
+> **This is a modified version** of [michenriksen/obsidian-writing-style](https://github.com/michenriksen/obsidian-writing-style) 1.0.0-beta, repaired on 29 December 2026 for current Obsidian and Vale. See [what changed](#what-changed-in-110). It needs Obsidian 1.8 or later on a computer, because Vale does not run on phones.
 
 The plugin uses the open-source [Vale](https://vale.sh) writing style linter to give you suggestions and warnings on much more than just spelling mistakes:
 
@@ -26,28 +26,37 @@ Once installed, the plugin adds an icon in the shape of an eye in the bottom sta
 
 Clicking the icon reveals a menu where it's possible to trigger a writing style check of the current document. It's also possible to toggle automatic checking as you write.
 
+Click underlined words to see the advice. From there you can apply a fix, ignore that one place, or turn the rule off.
+
 ### Configuring
 
-By default, the plugin uses [Google's developer documentation style guide](https://developers.google.com/style) as its base style guide, with the [write-good](https://github.com/errata-ai/write-good) and [alex](https://github.com/errata-ai/alex) packages enabled, but it's possible to customize this to your preferences in the plugin settings:
+The plugin starts with the [write-good](https://github.com/errata-ai/write-good) and [proselint](https://github.com/errata-ai/proselint) rules. In the settings you can add others, or start from the Google, Microsoft or Red Hat style guide. Those three are written for technical documentation.
 
-![Screenshot of the Obsidian Writing Style plugin's settings](screenshots/obsidian-writing-style-usage-2.png)
+If you already have a `.vale.ini`, put its full path in the settings. The plugin then uses your rules and never changes the file.
 
 ## Installation
 
-### Requirements
+1. Install [Vale](https://vale.sh) 3 or later. On Windows: `winget install -e --id errata-ai.Vale`. On a Mac: `brew install vale`. A new Vale works best, because the downloadable rules are written for it.
+2. In your vault, open the hidden folder `.obsidian/plugins` and make a folder called `obsidian-writing-style`.
+3. Put `main.js`, `manifest.json` and `styles.css` in it.
+4. In Obsidian, open **Settings → Community plugins**, reload the list, and turn on **Writing Style**.
 
-The plugin needs the Vale prose linting tool available to do the actual writing style checks. Go to [vale.sh](https://vale.sh/docs/vale-cli/installation/) and follow the installation steps for your operating system.
+To build from source: `npm install`, `npm test`, `npm run build`.
 
-### Installing the plugin
+## What changed in 1.1.0
 
-While the plugin is still in Beta, installation is a bit more involved until it's available in the Obsidian Plugin Directory:
-
-1. Download the latest release from the [project’s releases page](https://github.com/michenriksen/obsidian-writing-style/releases)
-2. Navigate to the directory of the Obsidian Vault where you want the plugin installed
-3. Navigate to the hidden directory `.obsidian/plugins` inside the Vault
-4. Inside the `plugins` directory, create a new directory called `obsidian-writing-style`
-5. Copy `main.js`, `styles.css`, and `manifest.json` from the release zip archive into the newly created directory
-6. In the Vault’s settings, the plugin should now be present under _Community plugins_ where it can be enabled and configured
+- Problems are shown. Before, a missing Vale, an old Vale or a wrong path left the icon spinning with no message.
+- The newest Vale on the computer is used, even when an old one comes first on the path. On Windows the path is no longer damaged, and no console window should flash.
+- Paths are no longer saved for you, so a vault that syncs works on every computer.
+- Your own Vale config is never overwritten.
+- Marks land on the right words after an emoji, and stay right when you edit during a check.
+- Checking as you write also notices deleting, pasting and undoing. In long notes it reads only the section you are in.
+- The advice box no longer opens over what you are typing, and is not cut off at the edge of the pane.
+- “Turn off this rule” is in the advice box.
+- The menus in the settings show what is stored. The Hugo switch no longer breaks every check.
+- The defaults suit general prose. Google's guide and “alex” are off unless you had them on.
+- The plugin is marked as desktop only. Support for Obsidian's old editor, which is gone, was removed.
+- `package.json` said MIT. The license has always been the AGPL in `LICENSE.md`, so it now says that.
 
 ## Thanks and Credits
 
