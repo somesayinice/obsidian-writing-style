@@ -6,7 +6,7 @@ This [Obsidian](https://obsidian.md/) plugin helps you write like a pro by highl
 
 > **Note**
 >
-> **This is a modified version** of [michenriksen/obsidian-writing-style](https://github.com/michenriksen/obsidian-writing-style) 1.0.0-beta, repaired on 29 December 2026 for current Obsidian and Vale. See [what changed](#what-changed-in-110). It needs Obsidian 1.8 or later on a computer, because Vale does not run on phones.
+> **This is a modified version** of [michenriksen/obsidian-writing-style](https://github.com/michenriksen/obsidian-writing-style) 1.0.0-beta, changed on 29 December 2026 for current Obsidian and Vale. See [what changed](#what-changed-in-120). It needs Obsidian 1.8 or later on a computer, because Vale does not run on phones.
 
 The plugin uses the open-source [Vale](https://vale.sh) writing style linter to give you suggestions and warnings on much more than just spelling mistakes:
 
@@ -28,11 +28,39 @@ Clicking the icon reveals a menu where it's possible to trigger a writing style 
 
 Click underlined words to see the advice. From there you can apply a fix, ignore that one place, or turn the rule off.
 
-### Configuring
+### Styles
 
-The plugin starts with the [write-good](https://github.com/errata-ai/write-good) and [proselint](https://github.com/errata-ai/proselint) rules. In the settings you can add others, or start from the Google, Microsoft or Red Hat style guide. Those three are written for technical documentation.
+A style is a set of rules. The plugin starts with [write-good](https://github.com/vale-cli/write-good) and [proselint](https://github.com/vale-cli/proselint).
 
-If you already have a `.vale.ini`, put its full path in the settings. The plugin then uses your rules and never changes the file.
+- **Browse library** lists every package in [Vale's library](https://github.com/vale-cli/packages). Some hold several styles, and you choose which ones to use.
+- **Add your own** takes a word list that you write, a folder or zip of Vale rules, or a link to a zip or a GitHub repository. You can also put style folders in Vale's folder by hand (**Advanced → Open folder**). They then show up in the list, turned off.
+
+In a word list, write one phrase on each line:
+
+```
+at the end of the day
+impact*
+utilize = use
+```
+
+### Vocabularies
+
+A vocabulary holds terms to accept and terms to avoid. Most rules leave accepted terms alone, and other spellings of them are flagged. Importing a folder that has an `accept.txt` or `reject.txt` adds it as a vocabulary.
+
+### Exceptions
+
+Choose what to skip (block quotes, quotations, headings, lists, tables, Obsidian's own markup, or your own patterns), and turn single rules off or change how serious they are.
+
+### Extra Vale settings
+
+Under **Advanced** there is a box for any other lines of a [`.vale.ini`](https://vale.sh/docs) file. They are added to your choices, and win where the two disagree. Vale checks them as you type.
+
+```
+write-good.Passive = NO
+TokenIgnores = (\{[^}]+\})
+```
+
+`StylesPath` and `Packages` are left to the plugin. If you already have a whole `.vale.ini`, give its path under **Your own config file**. The plugin then uses only that, and never changes it.
 
 ## Installation
 
@@ -42,6 +70,15 @@ If you already have a `.vale.ini`, put its full path in the settings. The plugin
 4. In Obsidian, open **Settings → Community plugins**, reload the list, and turn on **Writing Style**.
 
 To build from source: `npm install`, `npm test`, `npm run build`.
+
+## What changed in 1.2.0
+
+- Every package in Vale's library can be added, and your own styles too.
+- Vocabularies, spelling, doubled words, text to skip, and levels for single rules can be set.
+- There is a box for extra Vale settings.
+- Packages can no longer switch each other off. Vale lets a package's own settings replace yours, so the plugin now builds the config itself.
+- Advice about a whole note, such as a reading grade, is in the status bar menu.
+- Note properties are skipped.
 
 ## What changed in 1.1.0
 

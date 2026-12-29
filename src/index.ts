@@ -1,11 +1,15 @@
-import type { ChangeSet } from "@codemirror/state";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, sep } from "node:path";
+import { type ChangeSet, StateEffect, StateField } from "@codemirror/state";
 import type { EditorView, ViewUpdate } from "@codemirror/view";
-import { isAbsolute } from "node:path";
-import { FileSystemAdapter, MarkdownView, Menu, Notice, Plugin, editorInfoField, normalizePath, setIcon, setTooltip } from "obsidian";
+import { FileSystemAdapter, MarkdownView, Menu, Notice, Plugin, debounce, editorInfoField, normalizePath, requestUrl, setIcon, setTooltip } from "obsidian";
+import { type Level, type Source, type WordList, buildConfig, partsInUse, safeName } from "./config.ts";
 import { editorExtension, marks, setMarks } from "./editor.ts";
+import { type Files, Library, type Package, openZip, stripTop, webAddress } from "./library.ts";
+import { PartsModal, knownPackage } from "./modals.ts";
 import { DEFAULT_SETTINGS, type StyleCheckSettings, StyleCheckSettingsTab } from "./settings.ts";
-import { type Mark, marksFrom, sectionAround } from "./text.ts";
-import { Vale } from "./vale.ts";
+import { type Mark, isAboutNote, marksFrom, propertyLines, sectionAround } from "./text.ts";
+import { INSTALL, Vale, type ValeAlert, ValeError } from "./vale.ts";
 
 /** One check in progress. Edits made in the meantime are collected in `changes`. */
 interface Run {
@@ -15,29 +19,36 @@ interface Run {
 
 /** Above this many characters, checks while typing read only the section. */
 const LONG_NOTE = 60_000;
+/** How long to wait before trying a failed download again by itself. */
+const RETRY_MS = 5 * 60_000;
+
+/** What Vale says about the note as a whole, such as its reading grade. */
+const setAboutNote = StateEffect.define<ValeAlert[]>();
+const aboutNote = StateField.define<ValeAlert[]>({
+  create: () => [],
+  update: (now, tr) => tr.effects.reduce((v, e) => (e.is(setAboutNote) ? e.value : v), now)
+});
 
 export default class StyleCheckPlugin extends Plugin {
   declare settings: StyleCheckSettings;
   vale!: Vale;
+  library!: Library;
+  private dir!: string;
   private status!: HTMLElement;
   private runs = new Map<EditorView, Run>();
   private lastError = "";
+  private preparing: Promise<{ config: string; problems: string[] }> | null = null;
+  /** When each download last failed. */
+  private failed = new Map<string, number>();
 
   async onload(): Promise<void> {
     await this.loadSettings();
-    const dataDir = this.dataDir();
-    this.vale = new Vale(
-      () => ({
-        program: this.settings.valePath,
-        ownConfig: this.settings.configPath,
-        dataDir,
-        packages: [this.settings.baseStyle, ...this.settings.enabledPackages].filter(Boolean),
-        minAlertLevel: this.settings.minAlertLevel
-      }),
-      () => new Notice("Writing Style is downloading its rules. This happens once.")
-    );
+    this.dir = this.dataDir();
+    mkdirSync(this.dir, { recursive: true });
+    this.library = new Library(this.dir);
+    this.vale = new Vale(() => this.settings.valePath);
     this.addSettingTab(new StyleCheckSettingsTab(this.app, this));
-    this.registerEditorExtension(editorExtension(this));
+    this.registerEditorExtension([aboutNote, editorExtension(this)]);
 
     this.status = this.addStatusBarItem();
     this.status.addClass("mod-clickable", "sc-status");
@@ -67,11 +78,12 @@ export default class StyleCheckPlugin extends Plugin {
     this.runs.clear();
   }
 
+  // Checking
+
   /** The editor in front, or null in reading view. */
   private editor(): EditorView | null {
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (!view || view.getMode() !== "source") return null;
-    return (view.editor as unknown as { cm: EditorView }).cm;
+    return view ? editorOf(view) : null;
   }
 
   private async checkActive(): Promise<void> {
@@ -85,7 +97,7 @@ export default class StyleCheckPlugin extends Plugin {
     const view = this.editor();
     if (!view) return;
     this.forget(view);
-    view.dispatch({ effects: setMarks.of({ from: 0, to: view.state.doc.length, marks: [] }) });
+    view.dispatch({ effects: [setMarks.of({ from: 0, to: view.state.doc.length, marks: [] }), setAboutNote.of([])] });
     this.showStatus();
   }
 
@@ -98,7 +110,7 @@ export default class StyleCheckPlugin extends Plugin {
   }
 
   /** Checks a note, or part of it, and marks what Vale finds. */
-  async check(view: EditorView, options: { automatic?: boolean; all?: boolean; range?: { from: number; to: number } } = {}): Promise<void> {
+  async check(view: EditorView, options: { automatic?: boolean; all?: boolean; quiet?: boolean; range?: { from: number; to: number } } = {}): Promise<void> {
     this.runs.get(view)?.stop.abort();
     const run: Run = { stop: new AbortController(), changes: null };
     this.runs.set(view, run);
@@ -112,24 +124,29 @@ export default class StyleCheckPlugin extends Plugin {
     const from = view.state.doc.lineAt(range.from).from;
     const to = view.state.doc.lineAt(range.to).to;
     const text = doc.slice(from, to);
+    const whole = from === 0 && to === doc.length;
 
     try {
-      const alerts = await this.vale.lint(text, run.stop.signal);
+      const { config } = await this.prepare();
+      const result = run.stop.signal.aborted ? null : await this.vale.lint(config, text, run.stop.signal);
+      if (!result || this.runs.get(view) !== run || this.fileOf(view) !== file) return;
       this.lastError = "";
-      if (!alerts || this.runs.get(view) !== run || this.fileOf(view) !== file) return;
-      const skip = new Set(this.settings.ignoreRules);
       const known = new Set(this.dictionary());
-      let found = marksFrom(text, alerts.filter((a) => !skip.has(a.Check) && !known.has(a.Match)), from);
+      const properties = from === 0 ? propertyLines(doc) : 0;
+      const alerts = result.alerts.filter((a) => !known.has(a.Match) && (!this.settings.configPath || this.settings.rules[a.Check] !== "off"));
+      let found = marksFrom(text, alerts.filter((a) => !isAboutNote(a) && a.Line > properties), from);
       if (options.range) found = found.filter((m) => m.from < range.to && m.to > range.from);
       const { changes } = run;
       const at = (p: number, side: -1 | 1) => (changes ? changes.mapPos(p, side) : p);
       if (changes) found = found.flatMap((m): Mark[] => (changes.touchesRange(m.from, m.to) ? [] : [{ ...m, from: at(m.from, 1), to: at(m.to, -1) }])).filter((m) => m.to > m.from);
-      view.dispatch({ effects: setMarks.of({ from: at(range.from, -1), to: at(range.to, 1), marks: found }) });
+      const effects: StateEffect<unknown>[] = [setMarks.of({ from: at(range.from, -1), to: at(range.to, 1), marks: found })];
+      if (whole) effects.push(setAboutNote.of(alerts.filter(isAboutNote)));
+      view.dispatch({ effects });
     } catch (e) {
-      const message = (e as Error).message;
+      const message = this.explain(e as Error);
       // While typing, say a thing once and not every second.
-      if (!options.automatic || message !== this.lastError) new Notice(message, 12_000);
-      this.lastError = message;
+      if (!options.quiet && (!options.automatic || message !== this.lastError)) new Notice(message, 12_000);
+      this.lastError = options.quiet ? "" : message;
     } finally {
       if (this.runs.get(view) === run) this.runs.delete(view);
       this.showStatus();
@@ -148,12 +165,6 @@ export default class StyleCheckPlugin extends Plugin {
     this.runs.delete(view);
   }
 
-  async ignoreRule(rule: string): Promise<void> {
-    if (!this.settings.ignoreRules.includes(rule)) this.settings.ignoreRules.push(rule);
-    await this.saveSettings();
-    this.showStatus();
-  }
-
   private fileOf(view: EditorView): string | undefined {
     return view.state.field(editorInfoField, false)?.file?.path;
   }
@@ -165,10 +176,243 @@ export default class StyleCheckPlugin extends Plugin {
     return Array.isArray(words) ? words : [];
   }
 
+  // Getting Vale ready
+
+  /** Makes sure that every style is there and that the config is up to date. */
+  private prepare(): Promise<{ config: string; problems: string[] }> {
+    this.preparing ??= this.build().finally(() => (this.preparing = null));
+    return this.preparing;
+  }
+
+  private async build(): Promise<{ config: string; problems: string[] }> {
+    const { settings, library } = this;
+    if (settings.configPath) {
+      if (!isAbsolute(settings.configPath)) throw new ValeError(`“${settings.configPath}” is not a full path. Give the whole path of your Vale config in the settings, or clear it.`);
+      if (readFile(settings.configPath) === null) throw new ValeError(`There is no Vale config at ${settings.configPath}. Check the path in the settings.`);
+      return { config: settings.configPath, problems: [] };
+    }
+    library.reload();
+    const problems: string[] = [];
+    let said = false;
+    for (const s of settings.sources) {
+      if (!s.on || library.has(s.id)) continue;
+      if (Date.now() - (this.failed.get(s.id) ?? 0) < RETRY_MS) continue;
+      if (s.kind !== "list" && !said) {
+        await this.vale.which();
+        new Notice("Writing Style is getting its styles. This happens once.");
+        said = true;
+      }
+      try {
+        await this.fetchSource(s);
+      } catch (e) {
+        // One style that cannot be had should not stop the others.
+        this.failed.set(s.id, Date.now());
+        problems.push(`${s.id} is not in use: ${(e as Error).message}`);
+        new Notice(`${s.id} could not be downloaded, so it is not in use. ${(e as Error).message}`, 12_000);
+      }
+    }
+    const built = buildConfig({ ...settings, installed: library.installed, vocabularies: this.vocabulariesInUse() });
+    if (/^BasedOnStyles = $/m.test(built.ini) && !/^[\w-]+\.[\w-]+ = (?!NO$)/m.test(built.ini)) throw new ValeError("No styles are in use. Turn one on in the settings, or browse the library.");
+    const config = join(this.dir, ".vale.ini");
+    if (readFile(config) !== built.ini) writeFileSync(config, built.ini);
+    return { config, problems: [...problems, ...built.problems] };
+  }
+
+  /** Brings the files of a source, for the first time or again. */
+  private async fetchSource(s: Source): Promise<void> {
+    if (s.kind === "list") return this.library.saveList(s);
+    if (s.kind === "library") return this.library.download(s, (config) => this.vale.sync(config));
+    if (!s.url) throw new ValeError("Its files are missing. Remove it and add it again.");
+    const got = await this.fromWeb(s.url);
+    this.library.forget(s.id);
+    const { styles, vocabularies } = this.library.import(got.files, got.name, got.inside);
+    this.library.adopt(s.id, styles, vocabularies);
+  }
+
+  /** Puts a failure into words that a writer can act on. */
+  private explain(e: Error): string {
+    const problem = e instanceof ValeError ? e.problem : undefined;
+    if (!problem) return e.message;
+    const inside = `${this.library.styles}${sep}`;
+    if (samePath(problem.path.slice(0, inside.length), inside)) {
+      const [style, ...file] = problem.path.slice(inside.length).split(/[\\/]/);
+      const source = this.settings.sources.find((s) => this.library.installed[s.id]?.styles.includes(style));
+      if (source?.kind === "library") {
+        const { version } = this.vale;
+        this.vale.lookAgain();
+        return `“${source.id}” needs a newer Vale than yours (${version}). Update Vale, or turn off “${source.id}” in the settings. To update:\n${INSTALL}`;
+      }
+      return `Your style “${style}” has a mistake in ${file.join("/")}, line ${problem.line}: ${problem.text}`;
+    }
+    const line = samePath(problem.path, join(this.dir, ".vale.ini")) ? readFile(problem.path)?.split("\n")[problem.line - 1]?.trim() : "";
+    return line ? `Vale does not accept “${line}”. ${problem.text}` : `${problem.text}${problem.path ? ` (${problem.path}, line ${problem.line})` : ""}`;
+  }
+
+  /** Tries the config on an empty note. Gives back what is wrong with it. */
+  async testConfig(): Promise<string[]> {
+    try {
+      const { config, problems } = await this.prepare();
+      const result = await this.vale.lint(config, "Test.\n");
+      return [...problems, ...(result?.warnings ?? [])];
+    } catch (e) {
+      return [this.explain(e as Error)];
+    }
+  }
+
+  async finishedConfig(): Promise<string> {
+    return readFile((await this.prepare()).config) ?? "";
+  }
+
+  // Styles and vocabularies
+
+  vocabulariesInUse(): string[] {
+    const { settings, library } = this;
+    const brought = new Set(settings.sources.filter((s) => s.on).flatMap((s) => library.installed[s.id]?.vocabularies ?? []));
+    return library.vocabularies.filter((v) => settings.vocabularies[v] ?? brought.has(v));
+  }
+
+  rulesInUse(): { name: string; level: string; message: string }[] {
+    const { settings, library } = this;
+    const styles = settings.sources.filter((s) => s.on).flatMap((s) => partsInUse(s, library.installed[s.id]));
+    const rules = [...new Set(styles)].flatMap((s) => library.rules(s));
+    if (this.vocabulariesInUse().length)
+      rules.push({ name: "Vale.Terms", level: "error", message: "Another spelling of a term that your vocabulary accepts." }, { name: "Vale.Avoid", level: "error", message: "A term that your vocabulary avoids." });
+    if (settings.spelling) rules.push({ name: "Vale.Spelling", level: "error", message: "A word that is not in the dictionary." });
+    if (settings.repetition) rules.push({ name: "Vale.Repetition", level: "error", message: "A word that is typed twice." });
+    return rules;
+  }
+
+  about(id: string): string | undefined {
+    return knownPackage(id)?.description;
+  }
+
+  homepage(s: Source): string | undefined {
+    return s.kind === "library" ? (knownPackage(s.id)?.homepage ?? s.url?.replace(/\/releases\/.*$/, "")) : s.url;
+  }
+
+  async addPackage(p: Package): Promise<Source> {
+    const source: Source = { id: p.name, kind: "library", on: true, url: p.url };
+    await this.fetchSource(source);
+    source.on = this.library.installed[p.name].suggested.length > 0 || this.library.installed[p.name].styles.length === 0;
+    this.settings.sources.push(source);
+    await this.settingsChanged();
+    return source;
+  }
+
+  async updateSource(s: Source): Promise<void> {
+    const busy = new Notice(`Downloading ${s.id}…`, 0);
+    try {
+      this.failed.delete(s.id);
+      await this.fetchSource(s);
+      await this.settingsChanged();
+      new Notice(`${s.id} is up to date.`);
+    } finally {
+      busy.hide();
+    }
+  }
+
+  async removeSource(s: Source): Promise<void> {
+    const paths = this.library.forget(s.id);
+    this.settings.sources = this.settings.sources.filter((x) => x !== s);
+    await this.settingsChanged();
+    for (const p of paths) await this.trash(p);
+  }
+
+  async removeVocabulary(name: string): Promise<void> {
+    delete this.settings.vocabularies[name];
+    await this.trash(this.library.vocabularyPath(name));
+    await this.settingsChanged();
+  }
+
+  /** Moves something to the computer's trash, so that it can be brought back. */
+  private async trash(path: string): Promise<void> {
+    const { adapter } = this.app.vault;
+    const local = normalizePath(`${this.relativeDir()}/${path.slice(this.dir.length + 1).split(sep).join("/")}`);
+    if (!(await adapter.trashSystem(local))) await adapter.trashLocal(local);
+  }
+
+  async saveWordList(source: Source | null, name: string, list: WordList): Promise<void> {
+    if (source) {
+      source.list = list;
+      this.library.saveList(source);
+    } else {
+      const id = this.freeName(name);
+      const added: Source = { id, kind: "list", on: true, list };
+      this.library.saveList(added);
+      this.settings.sources.push(added);
+    }
+    await this.settingsChanged();
+  }
+
+  private freeName(name: string): string {
+    const id = safeName(name);
+    if (!id) throw new ValeError("Give the list a name, with letters or numbers in it.");
+    const taken = [...this.settings.sources.map((s) => s.id), ...Object.values(this.library.installed).flatMap((i) => i.styles), ...this.library.loose(), "Vale", "config"];
+    if (taken.some((t) => t.toLowerCase() === id.toLowerCase())) throw new ValeError(`There is already a style called “${id}”. Pick another name.`);
+    return id;
+  }
+
+  /** Adds styles and vocabularies from files on this computer or from the web. */
+  async importFiles(files: Files, name: string, inside = "", url?: string): Promise<void> {
+    const { styles, vocabularies } = this.library.import(files, name, inside);
+    for (const v of vocabularies) this.settings.vocabularies[v] = true;
+    if (styles.length) {
+      const used = new Set(this.settings.sources.map((s) => s.id));
+      let id = styles.length === 1 ? styles[0] : safeName(name) || styles[0];
+      while (used.has(id)) id += "-2";
+      this.library.adopt(id, styles, url ? vocabularies : []);
+      const source: Source = { id, kind: "import", on: styles.length === 1, ...(url ? { url } : {}) };
+      this.settings.sources.push(source);
+      if (styles.length > 1) new PartsModal(this.app, this, source, () => void ((source.on = true), this.settingsChanged())).open();
+    }
+    await this.settingsChanged();
+    const added = [styles.length ? `${styles.length === 1 ? "style" : "styles"} ${styles.slice(0, 5).join(", ")}` : "", vocabularies.length ? `${vocabularies.length === 1 ? "vocabulary" : "vocabularies"} ${vocabularies.join(", ")}` : ""];
+    new Notice(`Added ${added.filter(Boolean).join(" and ")}.`);
+  }
+
+  async importWeb(address: string): Promise<void> {
+    const got = await this.fromWeb(address);
+    await this.importFiles(got.files, got.name, got.inside, address.trim());
+  }
+
+  private async fromWeb(address: string): Promise<{ files: Files; name: string; inside: string }> {
+    const { url, name, inside, strip } = webAddress(address);
+    let r: { status: number; arrayBuffer: ArrayBuffer };
+    try {
+      r = await requestUrl({ url, throw: false });
+    } catch {
+      throw new ValeError("That address could not be reached. Check it, and your internet connection.");
+    }
+    if (r.status !== 200) throw new ValeError(r.status === 404 ? "Nothing was found at that address." : `That address answered with an error (${r.status}).`);
+    const files = openZip(new Uint8Array(r.arrayBuffer));
+    return { files: strip ? stripTop(files) : files, name, inside };
+  }
+
+  /** Lists style folders that were put in the folder by hand. */
+  adoptLooseStyles(): void {
+    for (const id of this.library.loose()) {
+      this.library.adopt(id, [id]);
+      if (!this.settings.sources.some((s) => s.id === id)) this.settings.sources.push({ id, kind: "import", on: false });
+    }
+  }
+
+  openStyles(): void {
+    const { shell } = (window as unknown as { require(m: "electron"): { shell: { openPath(p: string): Promise<string> } } }).require("electron");
+    void shell.openPath(this.library.styles);
+  }
+
+  async ignoreRule(rule: string): Promise<void> {
+    this.settings.rules[rule] = "off" satisfies Level;
+    await this.saveSettings();
+    this.showStatus();
+  }
+
+  // The status bar
+
   private showStatus(): void {
     const view = this.editor();
     const busy = view !== null && this.runs.has(view);
-    const count = view?.state.field(marks, false)?.size ?? 0;
+    const count = (view?.state.field(marks, false)?.size ?? 0) + (view?.state.field(aboutNote, false)?.length ?? 0);
     this.status.empty();
     setIcon(this.status.createSpan({ cls: busy ? "sc-loading" : "" }), busy ? "loader" : "eye");
     if (!busy && count) this.status.createSpan({ text: String(count) });
@@ -177,18 +421,32 @@ export default class StyleCheckPlugin extends Plugin {
 
   private menu(e: MouseEvent): void {
     const auto = this.settings.shouldAutoCheck;
-    new Menu()
-      .addItem((i) => i.setTitle("Check this note").setIcon("eye").onClick(() => void this.checkActive()))
-      .addItem((i) => i.setTitle("Check as I write").setIcon("pencil").setChecked(auto).onClick(() => void this.toggleAuto()))
-      .addItem((i) => i.setTitle("Clear suggestions").setIcon("eraser").onClick(() => this.clear()))
+    const menu = new Menu();
+    const notes = this.editor()?.state.field(aboutNote, false) ?? [];
+    for (const a of notes.slice(0, 10)) {
+      menu.addItem((i) => {
+        i.setTitle(a.Message).setIcon("info").setSection("about");
+        if (/^https?:/.test(a.Link ?? "")) i.onClick(() => void window.open(a.Link));
+      });
+    }
+    menu
+      .addItem((i) => i.setTitle("Check this note").setIcon("eye").setSection("do").onClick(() => void this.checkActive()))
+      .addItem((i) => i.setTitle("Check as I write").setIcon("pencil").setSection("do").setChecked(auto).onClick(() => void this.toggleAuto()))
+      .addItem((i) => i.setTitle("Clear suggestions").setIcon("eraser").setSection("do").onClick(() => this.clear()))
       .showAtMouseEvent(e);
   }
 
-  /** The plugin's own folder for Vale's config and rules. */
+  // Settings
+
+  /** The plugin's own folder, inside the vault. */
+  private relativeDir(): string {
+    return normalizePath(`${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/data`);
+  }
+
   private dataDir(): string {
-    const { adapter, configDir } = this.app.vault;
+    const { adapter } = this.app.vault;
     if (!(adapter instanceof FileSystemAdapter)) throw new Error("Writing Style needs the desktop app.");
-    return adapter.getFullPath(normalizePath(`${this.manifest.dir ?? `${configDir}/plugins/${this.manifest.id}`}/data`));
+    return adapter.getFullPath(this.relativeDir());
   }
 
   private async loadSettings(): Promise<void> {
@@ -200,12 +458,57 @@ export default class StyleCheckPlugin extends Plugin {
       if (!isAbsolute(config) || /[\\/]obsidian-writing-style[\\/]data[\\/]\.vale\.ini$/.test(config)) saved.configPath = "";
       if (!isAbsolute(saved.valePath ?? "")) saved.valePath = "";
     }
-    delete saved.saveValeConfig;
-    delete saved.glassBg;
-    this.settings = { ...structuredClone(DEFAULT_SETTINGS), ...saved };
+    if (Array.isArray(saved.enabledPackages)) {
+      // Up to version 1.1 there was one style guide and a few packages.
+      const ids = [saved.baseStyle, ...saved.enabledPackages].filter((x): x is string => typeof x === "string" && x !== "");
+      saved.sources = [...new Set(ids)].map((id) => ({ id, kind: "library", on: true }));
+      saved.rules = Object.fromEntries((Array.isArray(saved.ignoreRules) ? saved.ignoreRules : []).map((r) => [String(r), "off"]));
+    }
+    for (const old of ["saveValeConfig", "glassBg", "baseStyle", "enabledPackages", "ignoreRules"]) delete saved[old];
+    const defaults = structuredClone(DEFAULT_SETTINGS);
+    this.settings = { ...defaults, ...saved, skip: { ...defaults.skip, ...saved.skip } };
   }
 
   async saveSettings(): Promise<void> {
     await this.saveData(this.settings);
+  }
+
+  /**
+   * Saves, and shows the difference in the note behind the settings. `quiet` is
+   * for boxes being typed in, where a half-written line is not yet a mistake.
+   */
+  async settingsChanged(quiet = false): Promise<void> {
+    await this.saveSettings();
+    this.recheck(quiet);
+  }
+
+  private recheck = debounce(
+    (quiet: boolean) => {
+      const leaf = this.app.workspace.getMostRecentLeaf()?.view;
+      const view = leaf instanceof MarkdownView ? editorOf(leaf) : null;
+      if (!view) return;
+      const checked = (view.state.field(marks, false)?.size ?? 0) > 0;
+      if (checked || this.settings.shouldAutoCheck) void this.check(view, { automatic: true, all: true, quiet });
+    },
+    1200,
+    true
+  );
+}
+
+function editorOf(view: MarkdownView): EditorView | null {
+  return view.getMode() === "source" ? (view.editor as unknown as { cm: EditorView }).cm : null;
+}
+
+/** Windows accepts either slash and either case. */
+function samePath(a: string, b: string): boolean {
+  const plain = (p: string) => (process.platform === "win32" ? p.replace(/\//g, "\\").toLowerCase() : p);
+  return plain(a) === plain(b);
+}
+
+function readFile(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "obsidian-writing-style",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Plugin for Obsidian to use Vale for linting your writing style.",
   "main": "main.js",
   "type": "module",
@@ -9,20 +9,35 @@
     "check": "tsc --noEmit",
     "test": "node --test test/*.test.ts"
   },
-  "keywords": ["obsidian-plugin", "vale", "linter"],
+  "keywords": [
+    "obsidian-plugin",
+    "vale",
+    "linter"
+  ],
   "author": "Michael Henriksen",
   "contributors": [
-    { "name": "Clemens Ertle", "url": "https://github.com/Clemens-E" },
-    { "name": "Matthew Meyers", "url": "https://github.com/mgmeyers" }
+    {
+      "name": "Clemens Ertle",
+      "url": "https://github.com/Clemens-E"
+    },
+    {
+      "name": "Matthew Meyers",
+      "url": "https://github.com/mgmeyers"
+    }
   ],
-  "repository": { "url": "https://github.com/michenriksen/obsidian-writing-style" },
+  "repository": {
+    "url": "https://github.com/michenriksen/obsidian-writing-style"
+  },
   "license": "AGPL-3.0-only",
-  "engines": { "node": ">=22.18" },
+  "engines": {
+    "node": ">=22.18"
+  },
   "devDependencies": {
     "@codemirror/state": "^6.5.0",
     "@codemirror/view": "^6.36.0",
     "@types/node": "^22.0.0",
     "esbuild": "^0.28.0",
+    "fflate": "^0.8.4",
     "obsidian": "latest",
     "typescript": "^5.6.0"
   }

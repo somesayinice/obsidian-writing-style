@@ -1,7 +1,7 @@
 {
   "id": "obsidian-writing-style",
   "name": "Writing Style",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minAppVersion": "1.8.0",
   "description": "Write like a pro with the Vale writing style linter.",
   "author": "Michael Henriksen",

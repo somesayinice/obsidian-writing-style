@@ -84,3 +84,13 @@ export function sectionAround(text: string, at: number): { from: number; to: num
   }
   return { from, to: text.length };
 }
+
+/** The number of lines that the properties at the top of a note take up. */
+export function propertyLines(text: string): number {
+  if (!/^---[ \t]*\n/.test(text)) return 0;
+  const end = /\n(?:---|\.\.\.)[ \t]*(?:\n|$)/.exec(text.slice(3));
+  return end ? text.slice(0, 3 + end.index + 1).split("\n").length : 0;
+}
+
+/** Some rules judge the whole note, such as a reading grade. They point at nothing. */
+export const isAboutNote = (a: ValeAlert): boolean => a.Line === 1 && !a.Match && a.Span?.[0] === 1 && a.Span[1] === 1;

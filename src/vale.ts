@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 
 export type ValeSeverity = "suggestion" | "warning" | "error";
 
@@ -17,17 +17,12 @@ export interface ValeAlert {
 }
 
 /** A failure that the writer can do something about. */
-export class ValeError extends Error {}
-
-export interface ValeOptions {
-  /** Path to the program. Empty means: find it. */
-  program: string;
-  /** The writer's own config file. Only ever read. Empty means: use ours. */
-  ownConfig: string;
-  /** Where our config and the downloaded rules live. */
-  dataDir: string;
-  packages: string[];
-  minAlertLevel: ValeSeverity;
+export class ValeError extends Error {
+  problem?: Problem;
+  constructor(message: string, problem?: Problem) {
+    super(message);
+    this.problem = problem;
+  }
 }
 
 interface Program {
@@ -38,10 +33,7 @@ interface Program {
 /** The first version whose download command works with today's rule sets. */
 const OLDEST = 3;
 
-/** These add settings, not rules. Vale stops if one is listed as a style. */
-const NOT_STYLES = ["Hugo"];
-
-const INSTALL =
+export const INSTALL =
   process.platform === "win32"
     ? "winget install -e --id errata-ai.Vale"
     : process.platform === "darwin"
@@ -49,43 +41,50 @@ const INSTALL =
       : "sudo snap install vale";
 
 export class Vale {
-  private preparing: Promise<void> | null = null;
-  private options: () => ValeOptions;
-  private onDownload: () => void;
+  private chosen: () => string;
   /** The program in use, once a good one has been found. */
   private found: Program | null = null;
   private foundFor = "";
 
-  constructor(options: () => ValeOptions, onDownload: () => void) {
-    this.options = options;
-    this.onDownload = onDownload;
-  }
-
-  get config(): string {
-    const { ownConfig, dataDir } = this.options();
-    return ownConfig || join(dataDir, ".vale.ini");
+  /** `chosen` gives the path from the settings, or "" to look for Vale. */
+  constructor(chosen: () => string) {
+    this.chosen = chosen;
   }
 
   /** Checks a text. Stops early, with null, when the signal fires. */
-  async lint(text: string, signal: AbortSignal): Promise<ValeAlert[] | null> {
-    await this.prepare();
-    if (signal.aborted) return null;
-    const { code, out, err } = await this.run(["--ext", ".md", "--output", "JSON"], text, signal);
-    if (signal.aborted) return null;
+  async lint(config: string, text: string, signal?: AbortSignal): Promise<{ alerts: ValeAlert[]; warnings: string[] } | null> {
+    const { code, out, err } = await this.run(config, ["--ext", ".md", "--output", "JSON"], text, signal);
+    if (signal?.aborted) return null;
     // 0: nothing found. 1: found something. 2: Vale itself has a problem.
-    if (code === 0 || code === 1) {
-      try {
-        return Object.values(JSON.parse(out || "{}") as Record<string, ValeAlert[]>).flat();
-      } catch {
-        throw new ValeError("Vale sent an answer that could not be read. Is it version 2 or later?");
-      }
+    if (code !== 0 && code !== 1) throw new ValeError(plain(out || err), problemIn(out || err));
+    try {
+      const alerts = Object.values(JSON.parse(out || "{}") as Record<string, ValeAlert[]>).flat();
+      const warnings = plain(err).split("\n").flatMap((l) => /^W\d+ (.+)$/.exec(l.trim())?.[1] ?? []);
+      return { alerts, warnings };
+    } catch {
+      throw new ValeError("Vale sent an answer that could not be read. Try updating Vale.");
     }
-    throw new ValeError(this.explain(out || err));
+  }
+
+  /** Lets Vale download the packages that a config names. */
+  async sync(config: string): Promise<void> {
+    const { code, out, err } = await this.run(config, ["sync"], "");
+    if (code !== 0) throw new ValeError(plain(err || out));
+  }
+
+  /** The version in use, if one has been found. */
+  get version(): string | undefined {
+    return this.found?.version;
+  }
+
+  /** Looks again, so that an updated Vale is noticed without a restart. */
+  lookAgain(): void {
+    this.found = null;
   }
 
   /** Which Vale is used, for the Test button. */
   async which(): Promise<Program> {
-    this.found = null;
+    this.lookAgain();
     return this.locate();
   }
 
@@ -94,7 +93,7 @@ export class Vale {
    * one, so all of them are asked for their version.
    */
   private async locate(): Promise<Program> {
-    const chosen = this.options().program;
+    const chosen = this.chosen();
     if (this.found && this.foundFor === chosen) return this.found;
     const paths = chosen ? [chosen] : candidates();
     const all = (await Promise.all(paths.map((path) => this.versionOf(path)))).filter((p) => p !== null);
@@ -121,41 +120,9 @@ export class Vale {
     }
   }
 
-  /** Writes our config and downloads the rules, when either has changed. */
-  private prepare(): Promise<void> {
-    this.preparing ??= this.sync().finally(() => (this.preparing = null));
-    return this.preparing;
-  }
-
-  private async sync(): Promise<void> {
-    const { ownConfig, dataDir, packages, minAlertLevel } = this.options();
-    if (ownConfig) {
-      if (!isAbsolute(ownConfig)) throw new ValeError(`“${ownConfig}” is not a full path. Give the whole path of your Vale config in the settings, or clear it.`);
-      if (!existsSync(ownConfig)) throw new ValeError(`There is no Vale config at ${ownConfig}. Check the path in the settings.`);
-      return;
-    }
-    const styles = packages.filter((p) => !NOT_STYLES.includes(p));
-    if (!styles.length) throw new ValeError("No rules are turned on. Choose at least one set in the settings.");
-    mkdirSync(join(dataDir, "styles"), { recursive: true });
-    const ini = ["StylesPath = styles", `MinAlertLevel = ${minAlertLevel}`, `Packages = ${packages.join(", ")}`, "", "[*]", `BasedOnStyles = ${styles.join(", ")}`, ""].join("\n");
-    if (read(this.config) !== ini) writeFileSync(this.config, ini);
-
-    // The marker is written only after a download that worked, so a failed one
-    // (no Vale yet, no internet) is tried again at the next check.
-    const marker = join(dataDir, ".downloaded");
-    const wanted = packages.join(",");
-    if (read(marker) === wanted && styles.every((s) => existsSync(join(dataDir, "styles", s)))) return;
-    // Complain about Vale itself before promising a download.
-    await this.locate();
-    this.onDownload();
-    const { code, out, err } = await this.run(["sync"], "");
-    if (code !== 0) throw new ValeError(`Vale could not download its rules. Check your internet connection, then try again.\n${this.explain(err || out)}`);
-    writeFileSync(marker, wanted);
-  }
-
-  private async run(args: string[], input: string, signal?: AbortSignal): Promise<Result> {
+  private async run(config: string, args: string[], input: string, signal?: AbortSignal): Promise<Result> {
     const { path } = await this.locate();
-    return this.spawn(path, ["--config", this.config, ...args], input, signal, dirname(this.config));
+    return this.spawn(path, ["--config", config, ...args], input, signal, dirname(config));
   }
 
   private spawn(program: string, args: string[], input: string, signal?: AbortSignal, cwd?: string): Promise<Result> {
@@ -184,27 +151,28 @@ export class Vale {
       child.stdin.end(input);
     });
   }
+}
 
-  /** Puts Vale's own error into words that a writer can act on. */
-  private explain(output: string): string {
-    try {
-      const e = JSON.parse(output) as { Text?: string; Path?: string; Line?: number };
-      // A downloaded rule that Vale cannot read was written for a newer Vale.
-      const styles = join(this.options().dataDir, "styles") + sep;
-      if (e.Path?.startsWith(styles) && this.found) {
-        const set = e.Path.slice(styles.length).split(sep)[0];
-        // So that an updated Vale is noticed without a restart.
-        const { version } = this.found;
-        this.found = null;
-        return `The rules in “${set}” need a newer Vale than yours (${version}). Update Vale, or turn off “${set}” in the settings. To update:\n${INSTALL}`;
-      }
-      if (e.Text) return `Vale: ${e.Text}${e.Path ? ` (${e.Path}, line ${e.Line})` : ""}`;
-    } catch {
-      /* plain text */
-    }
-    const plain = output.replace(/\u001b\[[0-9;]*m/g, "").trim();
-    return plain ? `Vale: ${plain.slice(0, 400)}` : "Vale stopped without saying why.";
+/** Where Vale says that a problem is. */
+export interface Problem {
+  text: string;
+  path: string;
+  line: number;
+}
+
+function problemIn(output: string): Problem | undefined {
+  try {
+    const e = JSON.parse(output) as { Text?: string; Path?: string; Line?: number };
+    return e.Text ? { text: e.Text, path: e.Path ?? "", line: e.Line ?? 0 } : undefined;
+  } catch {
+    return undefined;
   }
+}
+
+/** Vale's output as a person would read it, without colours or JSON. */
+function plain(output: string): string {
+  const text = problemIn(output)?.text ?? output.replace(/\u001b\[[0-9;]*m/g, "").replace(/[^\n]*[█▓░][^\n]*/g, "").trim();
+  return text.slice(0, 600) || "Vale stopped without saying why.";
 }
 
 interface Result {
@@ -255,12 +223,4 @@ export function environment(env: NodeJS.ProcessEnv = process.env, platform: stri
   const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
   const separator = platform === "win32" ? ";" : platform === process.platform ? delimiter : ":";
   return { ...env, [key]: [env[key], ...extra].filter(Boolean).join(separator) };
-}
-
-function read(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
 }
