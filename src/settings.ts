@@ -1,9 +1,10 @@
-import { type App, Menu, Notice, PluginSettingTab, Setting, debounce, setIcon } from "obsidian";
+import { type App, Menu, Notice, Platform, PluginSettingTab, Setting, debounce, setIcon } from "obsidian";
 import type { Level, Skip, Source } from "./config.ts";
 import { partsInUse } from "./config.ts";
 import type StyleCheckPlugin from "./index.ts";
 import { ConfigModal, LibraryModal, PartsModal, RulesModal, SkipModal, TextModal, VocabularyModal, WordListModal, confirm, pickFiles } from "./modals.ts";
-import type { ValeSeverity } from "./vale.ts";
+import { VERSION } from "./release.ts";
+import { ValeError, type ValeSeverity } from "./vale.ts";
 
 export interface StyleCheckSettings {
   shouldAutoCheck: boolean;
@@ -42,6 +43,8 @@ export const DEFAULT_SETTINGS: StyleCheckSettings = {
   configPath: ""
 };
 
+const TRASH = Platform.isMobile ? "Its files go to your vault's trash." : "Its files go to your computer's trash.";
+
 /** Plainer than the library's own words, and known before it has been read. */
 const ABOUT: Record<string, string> = {
   "write-good": "Passive voice, weak adverbs, weasel words and wordy phrases.",
@@ -76,6 +79,15 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
     const scroll = containerEl.scrollTop;
     containerEl.empty();
     containerEl.addClass("sc-tab");
+    if (!plugin.library.isOpen) {
+      containerEl.createDiv({ cls: "sc-hint", text: "Reading your styles…" });
+      plugin.library.open().then(
+        () => containerEl.isShown() && this.display(),
+        (e: Error) => containerEl.setText(`Your styles could not be read. ${e.message}`)
+      );
+      return;
+    }
+    void this.missing(containerEl.createDiv());
 
     new Setting(containerEl)
       .setName("Check as I write")
@@ -86,7 +98,7 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
       .setDesc("Checks each note as it comes on screen, before you change anything. Reading view cannot show the marks.")
       .addToggle((t) => t.setValue(settings.checkOnOpen).onChange((v) => this.save({ checkOnOpen: v })));
 
-    if (settings.configPath) {
+    if (plugin.ownConfig) {
       new Setting(containerEl).setName("Your own Vale config is in use").setDesc("It decides which rules run, and the plugin never changes it. To choose rules here, clear its path under Advanced.");
     } else {
       new Setting(containerEl)
@@ -104,6 +116,17 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
     }
     this.advanced(containerEl);
     containerEl.scrollTop = scroll;
+  }
+
+  /** Says so at the top when there is no Vale to work with, because nothing else works then. */
+  private async missing(el: HTMLElement): Promise<void> {
+    const { plugin } = this;
+    try {
+      await plugin.vale.which();
+    } catch (e) {
+      const row = new Setting(el).setName("Vale is needed").setDesc((e as Error).message).setClass("sc-missing");
+      if (e instanceof ValeError && e.install) row.addButton((b) => b.setButtonText("Install").setCta().onClick(() => plugin.offerInstall(e.message, () => this.display())));
+    }
   }
 
   private async save(change: Partial<StyleCheckSettings>, how: { redraw?: boolean; quiet?: boolean } = {}): Promise<void> {
@@ -163,7 +186,7 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
     menu.addItem((i) =>
       i.setTitle("Remove").setIcon("trash-2").onClick(async () => {
         const own = s.kind !== "library" && !s.url;
-        if (own && !(await confirm(app, `Remove “${s.id}”?`, "Its files go to your computer's trash.", "Remove"))) return;
+        if (own && !(await confirm(app, `Remove “${s.id}”?`, TRASH, "Remove"))) return;
         await this.attempt(() => plugin.removeSource(s));
       })
     );
@@ -178,9 +201,10 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
         const picked = await pickFiles(this.containerEl.ownerDocument, folder);
         if (picked) await plugin.importFiles(picked.files, picked.name);
       });
-    new Menu()
-      .addItem((i) => i.setTitle("Write a word list").setIcon("list-plus").onClick(() => new WordListModal(app, plugin, null, redraw).open()))
-      .addItem((i) => i.setTitle("Import a folder of Vale rules").setIcon("folder-input").onClick(() => bring(true)))
+    const menu = new Menu().addItem((i) => i.setTitle("Write a word list").setIcon("list-plus").onClick(() => new WordListModal(app, plugin, null, redraw).open()));
+    // Phones let you pick a file, but not a folder.
+    if (!Platform.isMobile) menu.addItem((i) => i.setTitle("Import a folder of Vale rules").setIcon("folder-input").onClick(() => bring(true)));
+    menu
       .addItem((i) => i.setTitle("Import a zip file").setIcon("file-archive").onClick(() => bring(false)))
       .addItem((i) =>
         i.setTitle("Get one from the web").setIcon("globe").onClick(() =>
@@ -236,7 +260,7 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
             if (!from)
               menu.addItem((i) =>
                 i.setTitle("Remove").setIcon("trash-2").onClick(async () => {
-                  if (!(await confirm(app, `Remove “${name}”?`, "Its files go to your computer's trash.", "Remove"))) return;
+                  if (!(await confirm(app, `Remove “${name}”?`, TRASH, "Remove"))) return;
                   await this.attempt(() => plugin.removeVocabulary(name));
                 })
               );
@@ -285,9 +309,9 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
     const summary = el.createEl("summary");
     setIcon(summary.createSpan(), "chevron-right");
     summary.createSpan({ text: "Advanced" });
-    summary.createSpan({ cls: "sc-hint", text: "Extra Vale settings, your own config file, and where Vale is" });
+    summary.createSpan({ cls: "sc-hint", text: Platform.isMobile ? "Extra Vale settings, and Vale itself" : "Extra Vale settings, your own config file, and where Vale is" });
 
-    if (!settings.configPath) {
+    if (!plugin.ownConfig) {
       const extra = new Setting(el).setName("Extra Vale settings").setDesc("Lines as you would write them in a .vale.ini file. They are added to the choices above, and win where the two disagree.").setClass("sc-wide");
       const verdict = el.createDiv({ cls: "sc-verdict" });
       const test = debounce(
@@ -314,11 +338,14 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
         t.inputEl.setAttribute("aria-label", "Extra Vale settings");
       });
       if (settings.extra.trim()) test();
-      new Setting(el)
-        .setName("Vale's files")
-        .setDesc("The finished config, and the folder with all styles and vocabularies. You can also put style folders there yourself.")
-        .addButton((b) => b.setButtonText("Show config").onClick(() => void this.attempt(async () => new ConfigModal(app, await plugin.finishedConfig()).open())))
-        .addButton((b) => b.setButtonText("Open folder").onClick(() => plugin.openStyles()));
+      const files = new Setting(el).setName("Vale's files").addButton((b) => b.setButtonText("Show config").onClick(() => void this.attempt(async () => new ConfigModal(app, await plugin.finishedConfig()).open())));
+      if (Platform.isMobile) files.setDesc("The finished config.");
+      else files.setDesc("The finished config, and the folder with all styles and vocabularies. You can also put style folders there yourself.").addButton((b) => b.setButtonText("Open folder").onClick(() => plugin.openStyles()));
+    }
+    if (Platform.isMobile) {
+      if (settings.configPath) new Setting(el).setName("Your own config file is not in use here").setDesc("It is a file on a computer. On this device, the styles and choices above are used instead.");
+      void this.installed(el.createDiv());
+      return;
     }
 
     const own = new Setting(el)
@@ -341,13 +368,24 @@ export class StyleCheckSettingsTab extends PluginSettingTab {
       .addButton((b) =>
         b.setButtonText("Test").onClick(async () => {
           try {
-            const { path, version } = await plugin.vale.which();
-            new Notice(`Using Vale ${version} at ${path}`);
+            const { version, where } = await plugin.vale.which();
+            new Notice(`Using Vale ${version} ${where}`);
           } catch (e) {
             new Notice((e as Error).message, 12_000);
           }
         })
       );
+    void this.installed(el.createDiv());
+  }
+
+  /** The Vale that the plugin put here, and a way to take it away. */
+  private async installed(el: HTMLElement): Promise<void> {
+    const { vale } = this.plugin;
+    if (!(await vale.installed().catch(() => false))) return;
+    new Setting(el)
+      .setName("Vale, installed by this plugin")
+      .setDesc(Platform.isMobile ? `Version ${VERSION}, stored on this device and not in your vault.` : "In a folder of its own on this computer, and not in your vault.")
+      .addButton((b) => b.setButtonText("Remove").onClick(() => void this.attempt(() => vale.uninstall())));
   }
 }
 

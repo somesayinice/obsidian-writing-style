@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fixes, marksFrom, sectionAround } from "../src/text.ts";
-import { environment, newer, type ValeAlert } from "../src/vale.ts";
+import { environment } from "../src/desktop.ts";
+import { newer, readFailure, type ValeAlert } from "../src/vale.ts";
 
 const alert = (Line: number, Span: number[], more: Partial<ValeAlert> = {}): ValeAlert => ({ Line, Span, Check: "a.b", Link: "", Message: "", Match: "", Severity: "warning", ...more });
 
@@ -45,4 +46,14 @@ test("versions compare by number, not by letter", () => {
   assert.equal(newer("3.10.0", "3.9.9"), true);
   assert.equal(newer("1.3.2", "3.33.2"), false);
   assert.equal(newer("3.0", "3.0.0"), false);
+});
+
+test("a mistake is read the same way from the program and from the phone's Vale", () => {
+  const json = JSON.stringify({ Line: 5, Path: "styles/Mine/Bad.yml", Text: "Invalid pattern: missing closing ) in `(unclosed`", Code: "E201", Span: 6 });
+  const report = "E201 Invalid value [styles/Mine/Bad.yml:5:6]:\n\n   3  level: warning\n   4  tokens:\n   5*   - '(unclosed'\n\nInvalid pattern: missing closing ) in `(unclosed`\n\nExecution stopped with code 2.";
+  assert.deepEqual(readFailure(report).problem, readFailure(json).problem);
+  const whole = readFailure("E200 [BasedOnStyles] Configuration error\n\nStyle 'Nope' isn't on the StylesPath (styles).\n\nExecution stopped with code 2.");
+  assert.equal(whole.message, "Style 'Nope' isn't on the StylesPath (styles).");
+  assert.equal(whole.problem?.path, "");
+  assert.equal(readFailure("").message, "Vale stopped without saying why.");
 });

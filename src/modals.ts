@@ -1,8 +1,9 @@
-import { type App, Modal, Notice, Setting, SuggestModal, requestUrl } from "obsidian";
+import { type App, Modal, Notice, Setting, SuggestModal } from "obsidian";
+import { type Files, openZip, wanted } from "./archive.ts";
 import { type Level, type Source, partsInUse, safeName } from "./config.ts";
 import type StyleCheckPlugin from "./index.ts";
-import { type Files, LIBRARY_URL, type Package, openZip, wanted } from "./library.ts";
 import { ValeError, type ValeSeverity } from "./vale.ts";
+import { type Package, readLibrary } from "./web.ts";
 
 const LEVELS = { suggestion: "Suggestion", warning: "Warning", error: "Error" };
 
@@ -44,26 +45,6 @@ abstract class Form extends Modal {
     this.contentEl.empty();
   }
 }
-
-/** Kinds of styles, from the ones for general prose to the ones for code. */
-const ORDER = ["prose", "creative", "research", "inclusive-language", "accessibility", "ai", "docs", "ux", "hiring", "spelling", "localization", "markup", "code", "api", "config"];
-
-let shelf: Package[] | null = null;
-
-/** Vale's own list of packages. Read once for each time Obsidian runs. */
-export async function readLibrary(): Promise<Package[]> {
-  if (shelf) return shelf;
-  let list: Package[];
-  try {
-    list = (await requestUrl(LIBRARY_URL)).json as Package[];
-  } catch {
-    throw new ValeError("The style library could not be reached. Check your internet connection.");
-  }
-  const rank = (p: Package) => (p.deprecated ? 100 : Math.min(...p.tags.map((t) => ORDER.indexOf(t)).filter((n) => n >= 0), 50));
-  shelf = list.filter((p) => p.name && /^https:/.test(p.url)).sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
-  return shelf;
-}
-export const knownPackage = (name: string): Package | undefined => shelf?.find((p) => p.name === name);
 
 export class LibraryModal extends SuggestModal<Package> {
   constructor(
@@ -385,6 +366,40 @@ export class TextModal extends Form {
         window.setTimeout(() => t.inputEl.focus());
       });
     this.finish(this.label, () => this.run(value));
+  }
+}
+
+/** Asks before anything is downloaded, because it is a program and not a small one. */
+export class InstallModal extends Form {
+  constructor(
+    app: App,
+    private plugin: StyleCheckPlugin,
+    private why: string,
+    private done: () => void
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { vale } = this.plugin;
+    this.setTitle("Install Vale?");
+    this.contentEl.createEl("p", { text: this.why });
+    if (!vale.installBytes) return void this.contentEl.createEl("p", { text: "There is no ready-made Vale for this kind of device. You can build it yourself, and set its path in the settings." });
+    this.contentEl.createEl("p", {
+      cls: "sc-hint",
+      text: `Vale is the free program that reads your notes and finds what the styles describe. The download is ${Math.round(vale.installBytes / 1e6)} MB, from Vale's own page on GitHub. Your notes stay on this device.`
+    });
+    this.finish("Install", async () => {
+      const busy = new Notice("Installing Vale…", 0);
+      try {
+        await vale.install();
+        const { version, where } = await vale.which();
+        new Notice(`Vale ${version} is ${where}.`);
+      } finally {
+        busy.hide();
+      }
+      this.done();
+    });
   }
 }
 

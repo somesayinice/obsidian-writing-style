@@ -67,6 +67,7 @@
 .sc-verdict { padding: 0 0 var(--size-4-3); font-size: var(--font-ui-smaller); color: var(--text-muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .sc-verdict.sc-bad { color: var(--text-error); }
 .sc-file { display: none; }
+.sc-notice { margin-top: var(--size-4-2); }
 
 .sc-advanced { margin-top: var(--size-4-8); }
 .sc-advanced > summary { display: flex; align-items: center; gap: var(--size-4-2); padding: var(--size-4-2) 0; cursor: pointer; list-style: none; font-weight: var(--font-semibold); }
@@ -81,3 +82,9 @@
 .sc-rules .setting-item { content-visibility: auto; contain-intrinsic-size: auto 70px; }
 .sc-rules .setting-item-heading { padding-inline: 0; }
 .sc-config { max-height: 55vh; overflow: auto; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--font-ui-smaller); }
+
+/* Phones and tablets */
+.is-mobile .sc-popup button.sc-action { min-height: 44px; }
+.is-mobile .sc-fixes button { min-height: 40px; }
+.is-phone .sc-tab .setting-item-heading .setting-item-info { flex: 1 0 auto; }
+.is-phone .sc-tab .setting-item-heading .setting-item-control { flex: 0 1 auto; }

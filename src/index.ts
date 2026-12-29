@@ -1,15 +1,16 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, sep } from "node:path";
 import { type ChangeSet, StateEffect, StateField } from "@codemirror/state";
 import type { EditorView, ViewUpdate } from "@codemirror/view";
-import { FileSystemAdapter, MarkdownView, Menu, Notice, Plugin, debounce, editorInfoField, normalizePath, requestUrl, setIcon, setTooltip } from "obsidian";
+import { type FileSystemAdapter, MarkdownView, Menu, Notice, Platform, Plugin, debounce, editorInfoField, normalizePath, setIcon, setTooltip } from "obsidian";
+import { type Files, openZip, stripTop } from "./archive.ts";
 import { type Level, type Source, type WordList, buildConfig, partsInUse, safeName } from "./config.ts";
 import { editorExtension, marks, setMarks } from "./editor.ts";
-import { type Files, Library, type Package, openZip, stripTop, webAddress } from "./library.ts";
-import { PartsModal, knownPackage } from "./modals.ts";
+import { Library, webAddress } from "./library.ts";
+import { InstallModal, PartsModal } from "./modals.ts";
+import { VERSION } from "./release.ts";
 import { DEFAULT_SETTINGS, type StyleCheckSettings, StyleCheckSettingsTab } from "./settings.ts";
 import { type Mark, isAboutNote, marksFrom, propertyLines, sectionAround } from "./text.ts";
-import { INSTALL, Vale, type ValeAlert, ValeError } from "./vale.ts";
+import { type Config, type Disk, type Vale, type ValeAlert, ValeError, newer } from "./vale.ts";
+import { type Package, get, getVale, knownPackage } from "./web.ts";
 
 /** One check in progress. Edits made in the meantime are collected in `changes`. */
 interface Run {
@@ -17,6 +18,8 @@ interface Run {
   changes: ChangeSet | null;
 }
 
+/** The finished config, in the plugin's data folder. */
+const CONFIG = ".vale.ini";
 /** Above this many characters, checks while typing read only the section. */
 const LONG_NOTE = 60_000;
 /** How often, and how far apart, to look whether a note's text has loaded. */
@@ -36,20 +39,19 @@ export default class StyleCheckPlugin extends Plugin {
   declare settings: StyleCheckSettings;
   vale!: Vale;
   library!: Library;
-  private dir!: string;
+  private disk!: Disk;
+  /** Only on a computer: the way to the rest of its files. */
+  private computer: typeof import("./desktop.ts") | null = null;
   private status!: HTMLElement;
   private runs = new Map<EditorView, Run>();
   private lastError = "";
-  private preparing: Promise<{ config: string; problems: string[] }> | null = null;
+  private preparing: Promise<{ config: Config; problems: string[] }> | null = null;
   /** When each download last failed. */
   private failed = new Map<string, number>();
 
   async onload(): Promise<void> {
     await this.loadSettings();
-    this.dir = this.dataDir();
-    mkdirSync(this.dir, { recursive: true });
-    this.library = new Library(this.dir);
-    this.vale = new Vale(() => this.settings.valePath);
+    await this.setUp();
     this.addSettingTab(new StyleCheckSettingsTab(this.app, this));
     this.registerEditorExtension([aboutNote, editorExtension(this)]);
 
@@ -69,6 +71,8 @@ export default class StyleCheckPlugin extends Plugin {
     }
     workspace.onLayoutReady(() => this.lookAround());
     this.showStatus();
+    // Phones have no status bar, so its menu gets a place of its own.
+    if (Platform.isMobile) this.addRibbonIcon("eye", "Writing style", (e) => this.menu(e));
 
     // The ids are the original ones, so that existing hotkeys keep working.
     this.addCommand({
@@ -84,9 +88,33 @@ export default class StyleCheckPlugin extends Plugin {
   onunload(): void {
     for (const run of this.runs.values()) run.stop.abort();
     this.runs.clear();
+    this.vale.stop();
   }
 
-  // Checking
+  /** A phone cannot run programs or read its files at once, so it gets other parts. */
+  private async setUp(): Promise<void> {
+    const { adapter } = this.app.vault;
+    if (Platform.isMobile) {
+      const [{ PhoneDisk }, { PhoneVale }] = await Promise.all([import("./phone-disk.ts"), import("./mobile.ts")]);
+      const disk = new PhoneDisk(adapter, this.dataDir());
+      this.disk = disk;
+      this.vale = new PhoneVale(disk);
+      this.library = new Library(disk);
+      return;
+    }
+    const computer = await import("./desktop.ts");
+    this.computer = computer;
+    const root = (adapter as FileSystemAdapter).getFullPath(this.dataDir());
+    this.disk = new computer.ComputerDisk(root);
+    this.vale = new computer.ComputerVale(() => this.settings.valePath, root, getVale);
+    this.library = new Library(this.disk);
+    await this.library.open();
+  }
+
+  /** The writer's own config file. It has a path on a computer, so a phone cannot use it. */
+  get ownConfig(): string {
+    return this.computer ? this.settings.configPath : "";
+  }
 
   // Notes that open
 
@@ -186,6 +214,7 @@ export default class StyleCheckPlugin extends Plugin {
     const to = view.state.doc.lineAt(range.to).to;
     const text = doc.slice(from, to);
     const whole = from === 0 && to === doc.length;
+    const progress = Platform.isMobile && !options.automatic ? new PhoneProgress() : null;
 
     try {
       const { config } = await this.prepare();
@@ -194,7 +223,7 @@ export default class StyleCheckPlugin extends Plugin {
       this.lastError = "";
       const known = new Set(this.dictionary());
       const properties = from === 0 ? propertyLines(doc) : 0;
-      const alerts = result.alerts.filter((a) => !known.has(a.Match) && (!this.settings.configPath || this.settings.rules[a.Check] !== "off"));
+      const alerts = result.alerts.filter((a) => !known.has(a.Match) && (!this.ownConfig || this.settings.rules[a.Check] !== "off"));
       let found = marksFrom(text, alerts.filter((a) => !isAboutNote(a) && a.Line > properties), from);
       if (options.range) found = found.filter((m) => m.from < range.to && m.to > range.from);
       const { changes } = run;
@@ -203,15 +232,35 @@ export default class StyleCheckPlugin extends Plugin {
       const effects: StateEffect<unknown>[] = [setMarks.of({ from: at(range.from, -1), to: at(range.to, 1), marks: found })];
       if (whole) effects.push(setAboutNote.of(alerts.filter(isAboutNote)));
       view.dispatch({ effects });
+      progress?.found(found.length + (whole ? alerts.filter(isAboutNote).length : 0));
     } catch (e) {
-      const message = this.explain(e as Error);
+      const { message, install } = this.explain(e as Error);
       // While typing, say a thing once and not every second.
-      if (!options.quiet && (!options.automatic || message !== this.lastError)) new Notice(message, 12_000);
+      if (!options.quiet && (!options.automatic || message !== this.lastError)) {
+        if (install && !options.automatic) this.offerInstall(message, () => void this.check(view, options));
+        else this.tell(message, install);
+      }
       this.lastError = options.quiet ? "" : message;
     } finally {
+      progress?.end();
       if (this.runs.get(view) === run) this.runs.delete(view);
       this.showStatus();
     }
+  }
+
+  /** Asks whether to install Vale, and then goes on with what the writer wanted. */
+  offerInstall(why: string, then?: () => void): void {
+    new InstallModal(this.app, this, why, () => {
+      this.lastError = "";
+      this.lookAround();
+      then?.();
+    }).open();
+  }
+
+  /** Says what went wrong, with a way to install Vale if that would help. */
+  private tell(message: string, install = false): void {
+    const notice = new Notice(message, 12_000);
+    if (install) notice.messageEl.createDiv({ cls: "sc-notice" }).createEl("button", { text: "Install Vale", cls: "mod-cta" }).addEventListener("click", () => this.offerInstall(message));
   }
 
   /** Remembers what changed while Vale was reading. */
@@ -240,18 +289,20 @@ export default class StyleCheckPlugin extends Plugin {
   // Getting Vale ready
 
   /** Makes sure that every style is there and that the config is up to date. */
-  private prepare(): Promise<{ config: string; problems: string[] }> {
+  private prepare(): Promise<{ config: Config; problems: string[] }> {
     this.preparing ??= this.build().finally(() => (this.preparing = null));
     return this.preparing;
   }
 
-  private async build(): Promise<{ config: string; problems: string[] }> {
-    const { settings, library } = this;
-    if (settings.configPath) {
-      if (!isAbsolute(settings.configPath)) throw new ValeError(`“${settings.configPath}” is not a full path. Give the whole path of your Vale config in the settings, or clear it.`);
-      if (readFile(settings.configPath) === null) throw new ValeError(`There is no Vale config at ${settings.configPath}. Check the path in the settings.`);
-      return { config: settings.configPath, problems: [] };
+  private async build(): Promise<{ config: Config; problems: string[] }> {
+    const { settings, library, disk } = this;
+    if (this.computer && this.ownConfig) {
+      if (!isAbsolute(this.ownConfig)) throw new ValeError(`“${this.ownConfig}” is not a full path. Give the whole path of your Vale config in the settings, or clear it.`);
+      const ini = this.computer.readText(this.ownConfig);
+      if (ini === null) throw new ValeError(`There is no Vale config at ${this.ownConfig}. Check the path in the settings.`);
+      return { config: { path: this.ownConfig, ini }, problems: [] };
     }
+    await library.open();
     library.reload();
     const problems: string[] = [];
     let said = false;
@@ -272,17 +323,17 @@ export default class StyleCheckPlugin extends Plugin {
         new Notice(`${s.id} could not be downloaded, so it is not in use. ${(e as Error).message}`, 12_000);
       }
     }
-    const built = buildConfig({ ...settings, installed: library.installed, vocabularies: this.vocabulariesInUse() });
-    if (/^BasedOnStyles = $/m.test(built.ini) && !/^[\w-]+\.[\w-]+ = (?!NO$)/m.test(built.ini)) throw new ValeError("No styles are in use. Turn one on in the settings, or browse the library.");
-    const config = join(this.dir, ".vale.ini");
-    if (readFile(config) !== built.ini) writeFileSync(config, built.ini);
-    return { config, problems: [...problems, ...built.problems] };
+    const { ini, problems: more } = buildConfig({ ...settings, installed: library.installed, vocabularies: this.vocabulariesInUse() });
+    if (/^BasedOnStyles = $/m.test(ini) && !/^[\w-]+\.[\w-]+ = (?!NO$)/m.test(ini)) throw new ValeError("No styles are in use. Turn one on in the settings, or browse the library.");
+    if (disk.read(CONFIG) !== ini) disk.write(CONFIG, ini);
+    await disk.saved();
+    return { config: { path: this.computer ? this.fullPath(CONFIG) : CONFIG, ini }, problems: [...problems, ...more] };
   }
 
   /** Brings the files of a source, for the first time or again. */
   private async fetchSource(s: Source): Promise<void> {
     if (s.kind === "list") return this.library.saveList(s);
-    if (s.kind === "library") return this.library.download(s, (config) => this.vale.sync(config));
+    if (s.kind === "library") return this.library.place(s.id, await this.vale.download(s.id, s.url));
     if (!s.url) throw new ValeError("Its files are missing. Remove it and add it again.");
     const got = await this.fromWeb(s.url);
     this.library.forget(s.id);
@@ -291,22 +342,22 @@ export default class StyleCheckPlugin extends Plugin {
   }
 
   /** Puts a failure into words that a writer can act on. */
-  private explain(e: Error): string {
-    const problem = e instanceof ValeError ? e.problem : undefined;
-    if (!problem) return e.message;
-    const inside = `${this.library.styles}${sep}`;
-    if (samePath(problem.path.slice(0, inside.length), inside)) {
-      const [style, ...file] = problem.path.slice(inside.length).split(/[\\/]/);
+  private explain(e: Error): { message: string; install: boolean } {
+    const { problem, install } = e instanceof ValeError ? e : { problem: undefined, install: false };
+    if (!problem) return { message: e.message, install };
+    const say = (message: string, install = false) => ({ message, install });
+    const [, style, file] = /^styles\/([^/]+)\/(.+)$/.exec(problem.path) ?? [];
+    if (style) {
       const source = this.settings.sources.find((s) => this.library.installed[s.id]?.styles.includes(style));
-      if (source?.kind === "library") {
-        const { version } = this.vale;
-        this.vale.lookAgain();
-        return `“${source.id}” needs a newer Vale than yours (${version}). Update Vale, or turn off “${source.id}” in the settings. To update:\n${INSTALL}`;
-      }
-      return `Your style “${style}” has a mistake in ${file.join("/")}, line ${problem.line}: ${problem.text}`;
+      if (source?.kind !== "library") return say(`Your style “${style}” has a mistake in ${file}, line ${problem.line}: ${problem.text}`);
+      const { version = "" } = this.vale;
+      // The writer may update it in another way, so look again next time.
+      void this.vale.which().catch(() => {});
+      if (newer(VERSION, version)) return say(`“${source.id}” needs a newer Vale than yours (${version}). Install a new one, or turn off “${source.id}” in the settings.`, !this.settings.valePath);
+      return say(`“${source.id}” does not work with your Vale (${version}). Turn it off in the settings, or download it again there.`);
     }
-    const line = samePath(problem.path, join(this.dir, ".vale.ini")) ? readFile(problem.path)?.split("\n")[problem.line - 1]?.trim() : "";
-    return line ? `Vale does not accept “${line}”. ${problem.text}` : `${problem.text}${problem.path ? ` (${problem.path}, line ${problem.line})` : ""}`;
+    const line = problem.path === CONFIG ? this.disk.read(CONFIG)?.split("\n")[problem.line - 1]?.trim() : "";
+    return say(line ? `Vale does not accept “${line}”. ${problem.text}` : `${problem.text}${problem.path ? ` (${problem.path}, line ${problem.line})` : ""}`);
   }
 
   /** Tries the config on an empty note. Gives back what is wrong with it. */
@@ -316,12 +367,12 @@ export default class StyleCheckPlugin extends Plugin {
       const result = await this.vale.lint(config, "Test.\n");
       return [...problems, ...(result?.warnings ?? [])];
     } catch (e) {
-      return [this.explain(e as Error)];
+      return [this.explain(e as Error).message];
     }
   }
 
   async finishedConfig(): Promise<string> {
-    return readFile((await this.prepare()).config) ?? "";
+    return (await this.prepare()).config.ini;
   }
 
   // Styles and vocabularies
@@ -385,11 +436,13 @@ export default class StyleCheckPlugin extends Plugin {
     await this.settingsChanged();
   }
 
-  /** Moves something to the computer's trash, so that it can be brought back. */
+  /** Moves something to the trash, so that it can be brought back. */
   private async trash(path: string): Promise<void> {
     const { adapter } = this.app.vault;
-    const local = normalizePath(`${this.relativeDir()}/${path.slice(this.dir.length + 1).split(sep).join("/")}`);
-    if (!(await adapter.trashSystem(local))) await adapter.trashLocal(local);
+    await this.disk.saved();
+    const full = `${this.dataDir()}/${path}`;
+    if ((await adapter.exists(full)) && !(await adapter.trashSystem(full))) await adapter.trashLocal(full);
+    this.disk.remove(path);
   }
 
   async saveWordList(source: Source | null, name: string, list: WordList): Promise<void> {
@@ -438,14 +491,7 @@ export default class StyleCheckPlugin extends Plugin {
 
   private async fromWeb(address: string): Promise<{ files: Files; name: string; inside: string }> {
     const { url, name, inside, strip } = webAddress(address);
-    let r: { status: number; arrayBuffer: ArrayBuffer };
-    try {
-      r = await requestUrl({ url, throw: false });
-    } catch {
-      throw new ValeError("That address could not be reached. Check it, and your internet connection.");
-    }
-    if (r.status !== 200) throw new ValeError(r.status === 404 ? "Nothing was found at that address." : `That address answered with an error (${r.status}).`);
-    const files = openZip(new Uint8Array(r.arrayBuffer));
+    const files = openZip(await get(url));
     return { files: strip ? stripTop(files) : files, name, inside };
   }
 
@@ -458,8 +504,7 @@ export default class StyleCheckPlugin extends Plugin {
   }
 
   openStyles(): void {
-    const { shell } = (window as unknown as { require(m: "electron"): { shell: { openPath(p: string): Promise<string> } } }).require("electron");
-    void shell.openPath(this.library.styles);
+    this.computer?.openFolder(this.fullPath("styles"));
   }
 
   async ignoreRule(rule: string): Promise<void> {
@@ -477,7 +522,7 @@ export default class StyleCheckPlugin extends Plugin {
     this.status.empty();
     setIcon(this.status.createSpan({ cls: busy ? "sc-loading" : "" }), busy ? "loader" : "eye");
     if (!busy && count) this.status.createSpan({ text: String(count) });
-    setTooltip(this.status, busy ? "Checking writing style" : `Writing style: ${count === 1 ? "1 suggestion" : `${count} suggestions`}`, { placement: "top" });
+    setTooltip(this.status, busy ? "Checking writing style" : `Writing style: ${suggestions(count)}`, { placement: "top" });
   }
 
   private menu(e: MouseEvent): void {
@@ -501,14 +546,12 @@ export default class StyleCheckPlugin extends Plugin {
   // Settings
 
   /** The plugin's own folder, inside the vault. */
-  private relativeDir(): string {
+  private dataDir(): string {
     return normalizePath(`${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/data`);
   }
 
-  private dataDir(): string {
-    const { adapter } = this.app.vault;
-    if (!(adapter instanceof FileSystemAdapter)) throw new Error("Writing Style needs the desktop app.");
-    return adapter.getFullPath(this.relativeDir());
+  private fullPath(path: string): string {
+    return (this.app.vault.adapter as FileSystemAdapter).getFullPath(`${this.dataDir()}/${path}`);
   }
 
   private async loadSettings(): Promise<void> {
@@ -544,6 +587,7 @@ export default class StyleCheckPlugin extends Plugin {
   async settingsChanged(quiet = false): Promise<void> {
     await this.saveSettings();
     this.recheck(quiet);
+    await this.disk.saved();
   }
 
   private recheck = debounce(
@@ -563,20 +607,26 @@ export default class StyleCheckPlugin extends Plugin {
   );
 }
 
+/** Without a status bar, a phone has to say in another way that a check runs and what came of it. */
+class PhoneProgress {
+  private notice: Notice | null = null;
+  /** Most checks are done before anyone could read this. */
+  private timer = window.setTimeout(() => (this.notice = new Notice("Checking…", 0)), 500);
+
+  found(count: number): void {
+    new Notice(count ? suggestions(count) : "Nothing found.", 2500);
+  }
+
+  end(): void {
+    window.clearTimeout(this.timer);
+    this.notice?.hide();
+  }
+}
+
+const suggestions = (count: number) => (count === 1 ? "1 suggestion" : `${count} suggestions`);
+
 function editorOf(view: MarkdownView): EditorView | null {
   return view.getMode() === "source" ? (view.editor as unknown as { cm: EditorView }).cm : null;
 }
 
-/** Windows accepts either slash and either case. */
-function samePath(a: string, b: string): boolean {
-  const plain = (p: string) => (process.platform === "win32" ? p.replace(/\//g, "\\").toLowerCase() : p);
-  return plain(a) === plain(b);
-}
-
-function readFile(path: string): string | null {
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-}
+const isAbsolute = (path: string) => /^(?:[a-z]:)?[\\/]/i.test(path);
